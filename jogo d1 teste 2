@@ -1,0 +1,693 @@
+// jogo.c
+// Compilar: gcc -std=c99 -O2 -Wall -o jogo jogo.c
+// Versão em português: nomes de variáveis e funções em português.
+// Menu A-F e opção para digitar nome do arquivo. WASD (minúsculo) para mover 1 célula.
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <ctype.h>
+
+#define MAX_NOME 64
+#define MAX_POCOES 1000
+#define MAX_DESFAZER 10000
+#define MAX_LARGURA 512
+#define MAX_ALTURA 512
+
+typedef enum { CEL_LIVRE = 0, CEL_PAREDE, CEL_BAU, CEL_TRANCADA, CEL_SAIDA, CEL_EXPLORADOR } TipoCelula;
+typedef enum { ITEM_NENHUM = 0, ITEM_POCAO, ITEM_CHAVE, ITEM_BOMBA } TipoItem;
+
+typedef struct {
+    TipoCelula tipo;
+    char disp;
+    TipoItem item;
+    int item_valor;
+} Celula;
+
+typedef struct {
+    int largura, altura;
+    Celula celulas[MAX_ALTURA][MAX_LARGURA];
+    int ex_linha, ex_col;
+    int hp;
+    int hp_max;
+    int chaves;
+    int qtd_pocoes;
+    int secoes_pocoes[MAX_POCOES];
+    int contador_desfeitos;
+    time_t inicio_tempo;
+} EstadoJogo;
+
+typedef struct {
+    EstadoJogo *pilha[MAX_DESFAZER];
+    int topo;
+} PilhaDesfazer;
+
+/* empilha estado (cópia por atribuição) */
+void empilha_desfazer(PilhaDesfazer *p, EstadoJogo *est) {
+    if (!p || !est) return;
+    if (p->topo >= MAX_DESFAZER) return;
+    EstadoJogo *copia = (EstadoJogo*) malloc(sizeof(EstadoJogo));
+    if (!copia) { fprintf(stderr, "Erro ao alocar memória para desfazer\n"); return; }
+    *copia = *est;
+    p->pilha[p->topo++] = copia;
+}
+
+/* desempilha (recupera) */
+int desempilha_desfazer(PilhaDesfazer *p, EstadoJogo *est) {
+    if (!p || !est) return 0;
+    if (p->topo <= 0) return 0;
+    EstadoJogo *copia = p->pilha[--p->topo];
+    *est = *copia;
+    free(copia);
+    return 1;
+}
+
+/* reconhece caracteres típicos de parede */
+int eh_char_parede(char ch) {
+    if (ch == '*') return 1;
+    const char *chars = "┌┐└┘─│┬┴├┤┼╔╗╚╝═║╠╣╦╩╬";
+    for (const char *p = chars; *p; ++p) if (ch == *p) return 1;
+    return 0;
+}
+
+/* inicializa estado */
+void inicializa_estado(EstadoJogo *e) {
+    if (!e) return;
+    e->largura = e->altura = 0;
+    e->ex_linha = e->ex_col = -1;
+    e->hp = e->hp_max = 10;
+    e->chaves = 0;
+    e->qtd_pocoes = 0;
+    e->contador_desfeitos = 0;
+    e->inicio_tempo = time(NULL);
+    for (int r = 0; r < MAX_ALTURA; ++r)
+        for (int c = 0; c < MAX_LARGURA; ++c) {
+            e->celulas[r][c].tipo = CEL_LIVRE;
+            e->celulas[r][c].disp = ' ';
+            e->celulas[r][c].item = ITEM_NENHUM;
+            e->celulas[r][c].item_valor = 0;
+        }
+    for (int i = 0; i < MAX_POCOES; ++i) e->secoes_pocoes[i] = 0;
+}
+
+/* leitura de arquivo de mapa (respeita BOM UTF-8 se houver) */
+int ler_arquivo_mapa(const char *nome, EstadoJogo *e) {
+    if (!nome || !e) return 0;
+    FILE *f = fopen(nome, "rb");
+    if (!f) { perror("Erro abrir arquivo"); return 0; }
+
+    char linha[4096];
+    if (!fgets(linha, (int)sizeof(linha), f)) { fclose(f); return 0; }
+
+    char *s = linha;
+    if ((unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF) s += 3;
+
+    int largura = atoi(s);
+    if (!fgets(linha, (int)sizeof(linha), f)) { fclose(f); return 0; }
+    int altura = atoi(linha);
+
+    if (largura <= 0 || altura <= 0 || largura > MAX_LARGURA || altura > MAX_ALTURA) {
+        fprintf(stderr, "Dimensões inválidas: %d x %d\n", largura, altura);
+        fclose(f);
+        return 0;
+    }
+
+    e->largura = largura; e->altura = altura;
+
+    for (int r = 0; r < altura; ++r)
+        for (int c = 0; c < largura; ++c) {
+            e->celulas[r][c].tipo = CEL_LIVRE;
+            e->celulas[r][c].disp = ' ';
+            e->celulas[r][c].item = ITEM_NENHUM;
+            e->celulas[r][c].item_valor = 0;
+        }
+
+    e->ex_linha = e->ex_col = -1;
+
+    for (int r = 0; r < altura; ++r) {
+        if (!fgets(linha, (int)sizeof(linha), f)) linha[0] = '\0';
+        size_t L = strlen(linha);
+        while (L > 0 && (linha[L-1] == '\n' || linha[L-1] == '\r')) { linha[--L] = '\0'; }
+        for (int c = 0; c < largura; ++c) {
+            char ch = (c < (int)L) ? linha[c] : ' ';
+            e->celulas[r][c].disp = ch;
+            if (ch == '#') { e->celulas[r][c].tipo = CEL_EXPLORADOR; e->ex_linha = r; e->ex_col = c; }
+            else if (ch == 'B') { e->celulas[r][c].tipo = CEL_BAU; }
+            else if (ch == '$') { e->celulas[r][c].tipo = CEL_TRANCADA; }
+            else if (ch == '@') { e->celulas[r][c].tipo = CEL_SAIDA; }
+            else if (eh_char_parede(ch)) { e->celulas[r][c].tipo = CEL_PAREDE; e->celulas[r][c].disp = ch; }
+            else { e->celulas[r][c].tipo = CEL_LIVRE; }
+        }
+    }
+
+    fclose(f);
+
+    if (e->ex_linha < 0 || e->ex_col < 0) {
+        fprintf(stderr, "Mapa sem explorador (#)\n");
+        return 0;
+    }
+
+    /* contagem de portas e baús */
+    int portas_trancadas = 0, baus = 0;
+    for (int r = 0; r < e->altura; ++r)
+        for (int c = 0; c < e->largura; ++c) {
+            if (e->celulas[r][c].tipo == CEL_TRANCADA) portas_trancadas++;
+            if (e->celulas[r][c].tipo == CEL_BAU) baus++;
+        }
+    if (baus < portas_trancadas) {
+        fprintf(stderr, "Número de baús (%d) menor que portas trancadas (%d)\n", baus, portas_trancadas);
+        return 0;
+    }
+
+    /* coletar posições de baús */
+    int *br = NULL, *bc = NULL;
+    if (baus > 0) {
+        br = (int*) malloc(sizeof(int) * baus);
+        bc = (int*) malloc(sizeof(int) * baus);
+        if (!br || !bc) { fprintf(stderr, "Erro alocar memória\n"); free(br); free(bc); return 0; }
+    }
+    int idx = 0;
+    for (int r = 0; r < e->altura; ++r)
+        for (int c = 0; c < e->largura; ++c)
+            if (e->celulas[r][c].tipo == CEL_BAU) { br[idx] = r; bc[idx] = c; idx++; }
+
+    /* embaralhar e atribuir itens */
+    srand((unsigned int) time(NULL));
+    for (int i = baus - 1; i > 0; --i) {
+        int j = rand() % (i + 1);
+        int tr = br[i], tc = bc[i];
+        br[i] = br[j]; bc[i] = bc[j];
+        br[j] = tr; bc[j] = tc;
+    }
+
+    int atribuida = 0;
+    for (int i = 0; i < baus; ++i) {
+        int r = br[i], c = bc[i];
+        if (atribuida < portas_trancadas) {
+            e->celulas[r][c].item = ITEM_CHAVE;
+            e->celulas[r][c].item_valor = 0;
+            atribuida++;
+        } else {
+            int t = rand() % 2;
+            if (t == 0) { e->celulas[r][c].item = ITEM_POCAO; e->celulas[r][c].item_valor = 1 + (rand() % 5); }
+            else { e->celulas[r][c].item = ITEM_BOMBA; e->celulas[r][c].item_valor = 1 + (rand() % 4); }
+        }
+    }
+
+    free(br); free(bc);
+
+    e->hp = e->hp_max = 10;
+    e->chaves = 0;
+    e->qtd_pocoes = 0;
+    for (int i = 0; i < MAX_POCOES; ++i) e->secoes_pocoes[i] = 0;
+    e->inicio_tempo = time(NULL);
+    e->contador_desfeitos = 0;
+
+    return 1;
+}
+
+/* limpa tela (ANSI) */
+void limpar_tela(void) {
+    printf("\033[2J\033[H");
+}
+
+/* imprime mapa com cabeçalhos de coluna */
+void imprime_mapa(EstadoJogo *e, int mostrar_caminho, int path_l[], int path_c[], int path_len) {
+    if (!e) return;
+    int W = e->largura, H = e->altura;
+    printf("   ");
+    for (int c = 0; c < W; ++c) { if (c % 10 == 0) printf("%d", (c / 10) % 10); else printf(" "); }
+    printf("\n   ");
+    for (int c = 0; c < W; ++c) printf("%d", c % 10);
+    printf("\n");
+    for (int r = 0; r < H; ++r) {
+        printf("%02d ", r);
+        for (int c = 0; c < W; ++c) {
+            if (r == e->ex_linha && c == e->ex_col) { putchar('#'); continue; }
+            int onpath = 0;
+            if (mostrar_caminho && path_len > 0 && path_l && path_c) {
+                for (int k = 0; k < path_len; ++k) if (path_l[k] == r && path_c[k] == c) { onpath = 1; break; }
+            }
+            if (onpath) { putchar('%'); continue; }
+            TipoCelula t = e->celulas[r][c].tipo;
+            if (t == CEL_PAREDE) putchar(e->celulas[r][c].disp);
+            else if (t == CEL_BAU) putchar('B');
+            else if (t == CEL_TRANCADA) putchar('$');
+            else if (t == CEL_SAIDA) putchar('@');
+            else putchar(' ');
+        }
+        printf("\n");
+    }
+}
+
+/* verificações de atravessabilidade */
+int eh_traversavel(EstadoJogo *e, int r, int c) {
+    if (!e) return 0;
+    if (r < 0 || r >= e->altura || c < 0 || c >= e->largura) return 0;
+    TipoCelula t = e->celulas[r][c].tipo;
+    if (t == CEL_PAREDE) return 0;
+    if (t == CEL_BAU) return 0;
+    if (t == CEL_TRANCADA) return 0;
+    return 1;
+}
+
+/* busca BFS que retorna caminho (out arrays devem ter espaço >= W*H) */
+int busca_bfs(EstadoJogo *e, int sr, int sc, int tr, int tc, int out_l[], int out_c[], int *out_len) {
+    if (!e || !out_l || !out_c || !out_len) return 0;
+    if (tr < 0 || tr >= e->altura || tc < 0 || tc >= e->largura) return 0;
+    if (!(e->celulas[tr][tc].tipo == CEL_LIVRE || e->celulas[tr][tc].tipo == CEL_SAIDA)) return 0;
+
+    int H = e->altura, W = e->largura;
+    size_t nv = (size_t)H * (size_t)W;
+    unsigned char *visit = (unsigned char*) malloc(nv);
+    int *pr = (int*) malloc(sizeof(int) * nv);
+    int *pc = (int*) malloc(sizeof(int) * nv);
+    int *qr = (int*) malloc(sizeof(int) * nv);
+    int *qc = (int*) malloc(sizeof(int) * nv);
+    if (!visit || !pr || !pc || !qr || !qc) {
+        free(visit); free(pr); free(pc); free(qr); free(qc);
+        return 0;
+    }
+    for (size_t i = 0; i < nv; ++i) { visit[i] = 0; pr[i] = -1; pc[i] = -1; }
+
+    int qh = 0, qt = 0;
+    qr[qt] = sr; qc[qt] = sc; qt++; visit[sr * W + sc] = 1;
+
+    int dr[4] = {-1,1,0,0}, dc[4] = {0,0,-1,1};
+    int achou = 0;
+    while (qh < qt) {
+        int r = qr[qh], c = qc[qh]; qh++;
+        if (r == tr && c == tc) { achou = 1; break; }
+        for (int d = 0; d < 4; ++d) {
+            int nr = r + dr[d], nc = c + dc[d];
+            if (nr < 0 || nr >= H || nc < 0 || nc >= W) continue;
+            size_t idx = (size_t)nr * W + (size_t)nc;
+            if (visit[idx]) continue;
+            if (e->celulas[nr][nc].tipo == CEL_PAREDE) continue;
+            if (e->celulas[nr][nc].tipo == CEL_BAU) continue;
+            if (e->celulas[nr][nc].tipo == CEL_TRANCADA) continue;
+            visit[idx] = 1;
+            pr[idx] = r; pc[idx] = c;
+            qr[qt] = nr; qc[qt] = nc; qt++;
+        }
+    }
+    if (!achou) { free(visit); free(pr); free(pc); free(qr); free(qc); return 0; }
+
+    int len = 0;
+    int cr = tr, cc = tc;
+    while (!(cr == sr && cc == sc)) {
+        out_l[len] = cr; out_c[len] = cc; len++;
+        size_t idx = (size_t)cr * W + (size_t)cc;
+        int rr = pr[idx], rc = pc[idx];
+        cr = rr; cc = rc;
+        if (cr == -1 && cc == -1) break;
+    }
+    for (int i = 0; i < len / 2; ++i) {
+        int tl = out_l[i], tc2 = out_c[i];
+        out_l[i] = out_l[len - 1 - i];
+        out_c[i] = out_c[len - 1 - i];
+        out_l[len - 1 - i] = tl;
+        out_c[len - 1 - i] = tc2;
+    }
+    *out_len = len;
+    free(visit); free(pr); free(pc); free(qr); free(qc);
+    return 1;
+}
+
+/* retorna posição de baú adjacente, se houver */
+int bau_adjacente(EstadoJogo *e, int *lr, int *lc) {
+    if (!e || !lr || !lc) return 0;
+    int dr[4] = {-1,1,0,0}, dc[4] = {0,0,-1,1};
+    for (int d = 0; d < 4; ++d) {
+        int nr = e->ex_linha + dr[d], nc = e->ex_col + dc[d];
+        if (nr < 0 || nr >= e->altura || nc < 0 || nc >= e->largura) continue;
+        if (e->celulas[nr][nc].tipo == CEL_BAU) { *lr = nr; *lc = nc; return 1; }
+    }
+    return 0;
+}
+
+/* abre baú e aplica efeito */
+void abrir_bau(EstadoJogo *e, int r, int c) {
+    if (!e) return;
+    if (r < 0 || r >= e->altura || c < 0 || c >= e->largura) return;
+    if (e->celulas[r][c].tipo != CEL_BAU) return;
+    TipoItem it = e->celulas[r][c].item;
+    int val = e->celulas[r][c].item_valor;
+    e->celulas[r][c].tipo = CEL_LIVRE;
+    e->celulas[r][c].disp = ' ';
+    e->celulas[r][c].item = ITEM_NENHUM;
+    e->celulas[r][c].item_valor = 0;
+    if (it == ITEM_CHAVE) {
+        e->chaves++;
+        printf("Você encontrou uma CHAVE mágica! Chaves agora: %d\n", e->chaves);
+    } else if (it == ITEM_POCAO) {
+        if (e->qtd_pocoes < MAX_POCOES) {
+            e->secoes_pocoes[e->qtd_pocoes++] = val;
+            printf("Você encontrou uma POÇÃO (+%d hp). Guardada no slot %d.\n", val, e->qtd_pocoes);
+        } else {
+            printf("Achou uma poção, mas a mochila está cheia. Poção perdida.\n");
+        }
+    } else if (it == ITEM_BOMBA) {
+        int dano = val;
+        e->hp -= dano;
+        if (e->hp < 0) e->hp = 0;
+        printf("BOOOM! Era uma BOMBA! Você perdeu %d pontos de vida. Vida atual: %d\n", dano, e->hp);
+    } else {
+        printf("Baú vazio!\n");
+    }
+}
+
+/* usa poção do slot (1..qtd) */
+void usar_pocao_slot(EstadoJogo *e, int slot) {
+    if (!e) return;
+    if (slot < 1 || slot > e->qtd_pocoes) { printf("Slot inválido ou sem poção.\n"); return; }
+    int val = e->secoes_pocoes[slot - 1];
+    if (val <= 0) { printf("Slot vazio.\n"); return; }
+    int antes = e->hp;
+    e->hp += val;
+    if (e->hp > e->hp_max) e->hp = e->hp_max;
+    for (int i = slot - 1; i < e->qtd_pocoes - 1; ++i) e->secoes_pocoes[i] = e->secoes_pocoes[i + 1];
+    e->secoes_pocoes[e->qtd_pocoes - 1] = 0;
+    e->qtd_pocoes--;
+    printf("Usou poção do slot %d (+%d). Vida: %d -> %d\n", slot, val, antes, e->hp);
+}
+
+/* usa chave em porta trancada adjacente */
+void usar_chave_adj(EstadoJogo *e) {
+    if (!e) return;
+    int dr[4] = {-1,1,0,0}, dc[4] = {0,0,-1,1};
+    for (int d = 0; d < 4; ++d) {
+        int nr = e->ex_linha + dr[d], nc = e->ex_col + dc[d];
+        if (nr < 0 || nr >= e->altura || nc < 0 || nc >= e->largura) continue;
+        if (e->celulas[nr][nc].tipo == CEL_TRANCADA) {
+            if (e->chaves <= 0) { printf("Sem chaves para abrir porta.\n"); return; }
+            e->chaves--;
+            e->celulas[nr][nc].tipo = CEL_LIVRE;
+            e->celulas[nr][nc].disp = ' ';
+            printf("Você destrancou uma porta. Chaves restantes: %d\n", e->chaves);
+            return;
+        }
+    }
+    printf("Nenhuma porta trancada adjacente.\n");
+}
+
+/* entrada segura: fgets + trim */
+static void entrada_segura(char *buf, size_t tam) {
+    if (!buf || tam == 0) return;
+    if (!fgets(buf, (int)tam, stdin)) { buf[0] = '\0'; return; }
+    size_t ln = strlen(buf);
+    while (ln > 0 && (buf[ln-1] == '\n' || buf[ln-1] == '\r')) { buf[--ln] = '\0'; }
+}
+
+/* tenta mover jogador em (dr,dc) se possível */
+int tenta_mover(EstadoJogo *e, int dr, int dc) {
+    if (!e) return 0;
+    int nr = e->ex_linha + dr, nc = e->ex_col + dc;
+    if (!eh_traversavel(e, nr, nc)) return 0;
+    /* aplica movimento */
+    e->celulas[e->ex_linha][e->ex_col].tipo = CEL_LIVRE;
+    e->celulas[e->ex_linha][e->ex_col].disp = ' ';
+    e->ex_linha = nr; e->ex_col = nc;
+    return 1;
+}
+
+/* MAIN */
+int main(void) {
+    static EstadoJogo estado;
+    inicializa_estado(&estado);
+
+    const char pasta[] = "C:\\Users\\Usuario\\OneDrive\\Documents\\gustavo\\mapa\\";
+    const char *tabela_mapas[6] = {
+        "ed1-trabalho-jogo_exploracao-mapa_a-ascii.txt",
+        "ed1-trabalho-jogo_exploracao-mapa_a-utf8.txt",
+        "ed1-trabalho-jogo_exploracao-mapa_b-ascii.txt",
+        "ed1-trabalho-jogo_exploracao-mapa_b-utf8.txt",
+        "ed1-trabalho-jogo_exploracao-mapa_c-ascii.txt",
+        "ed1-trabalho-jogo_exploracao-mapa_c-utf8.txt"
+    };
+
+    char nome_jogador[MAX_NOME];
+    char escolha[2048];
+    char caminho_completo[4096];
+
+    printf("Nome do jogador (max 10 chars): ");
+    entrada_segura(nome_jogador, sizeof(nome_jogador));
+    if (strlen(nome_jogador) == 0) {
+        strncpy(nome_jogador, "Aventureiro", sizeof(nome_jogador) - 1);
+        nome_jogador[sizeof(nome_jogador) - 1] = '\0';
+    }
+
+    /* menu de mapas (pergunta qual carregar) */
+    printf("\nEscolha o mapa:\n");
+    printf(" A - %s\n", tabela_mapas[0]);
+    printf(" B - %s\n", tabela_mapas[1]);
+    printf(" C - %s\n", tabela_mapas[2]);
+    printf(" D - %s\n", tabela_mapas[3]);
+    printf(" E - %s\n", tabela_mapas[4]);
+    printf(" F - %s\n", tabela_mapas[5]);
+    printf("\nDigite a letra (A-F) ou digite o nome do arquivo exatamente (ou deixe em branco para A): ");
+
+    entrada_segura(escolha, sizeof(escolha));
+    size_t ln = strlen(escolha);
+    if (ln == 1) {
+        char ch = (char) toupper((unsigned char) escolha[0]);
+        if (ch >= 'A' && ch <= 'F') {
+            int idx = ch - 'A';
+            (void) snprintf(caminho_completo, sizeof(caminho_completo), "%s%s", pasta, tabela_mapas[idx]);
+        } else {
+            (void) snprintf(caminho_completo, sizeof(caminho_completo), "%s%s", pasta, escolha);
+        }
+    } else if (ln == 0) {
+        (void) snprintf(caminho_completo, sizeof(caminho_completo), "%s%s", pasta, tabela_mapas[0]);
+    } else {
+        (void) snprintf(caminho_completo, sizeof(caminho_completo), "%s%s", pasta, escolha);
+    }
+
+    printf("Tentando abrir: %s\n", caminho_completo);
+    fflush(stdout);
+    if (!ler_arquivo_mapa(caminho_completo, &estado)) {
+        fprintf(stderr, "Falha ao carregar mapa: %s\n", caminho_completo);
+        /* se não existe, cria um arquivo de exemplo no caminho solicitado */
+        FILE *f = fopen(caminho_completo, "wb");
+        if (f) {
+            const char exemplo[] =
+                "39\n"
+                "11\n"
+                "***************************************\n"
+                "*   * *B      *           *    B*     *\n"
+                "*** * ***** *** * *** *** *** ***** * *\n"
+                "*   * *#*       *B* *   *B* *       * *\n"
+                "* * * * * * *** *** *** *** * ***** * *\n"
+                "*B*       * *     *         *   * *B*B*\n"
+                "***** ***** *** * * *** * * * *** *****\n"
+                "*     *B*B* *   *B*   *B* *   *   *  B*\n"
+                "*** *** * * * * *** * *** *** * * * ***\n"
+                "*B  *         *     *           *  $$$@\n"
+                "***************************************\n";
+            fwrite(exemplo, 1, strlen(exemplo), f);
+            fclose(f);
+            printf("Arquivo de exemplo criado em: %s\n", caminho_completo);
+            printf("Reinicie o jogo para carregar o mapa criado.\n");
+            return 0;
+        } else {
+            fprintf(stderr, "Não foi possível criar arquivo de exemplo. Saindo.\n");
+            return 1;
+        }
+    }
+
+    PilhaDesfazer pdesf; pdesf.topo = 0;
+    estado.inicio_tempo = time(NULL);
+
+    for (;;) {
+        limpar_tela();
+        printf("Jogador: %s   Vida: %d/%d   Chaves: %d   Poções: %d\n",
+               nome_jogador, estado.hp, estado.hp_max, estado.chaves, estado.qtd_pocoes);
+        if (estado.qtd_pocoes > 0) {
+            printf("Poções: ");
+            for (int i = 0; i < estado.qtd_pocoes; ++i) printf("[%d]=+%d ", i + 1, estado.secoes_pocoes[i]);
+            printf("\n");
+        }
+        imprime_mapa(&estado, 0, NULL, NULL, 0);
+
+        if (estado.hp <= 0) {
+            printf("\nVocê morreu. Fim de jogo.\n");
+            break;
+        }
+        if (estado.celulas[estado.ex_linha][estado.ex_col].tipo == CEL_SAIDA || estado.celulas[estado.ex_linha][estado.ex_col].disp == '@') {
+            time_t fim = time(NULL);
+            double s = difftime(fim, estado.inicio_tempo);
+            printf("\nParabéns! Você alcançou a saída. Tempo: %.0f segundos. Desfazer realizadas: %d\n",
+                   s, estado.contador_desfeitos);
+            break;
+        }
+
+        printf("\nComandos:\n");
+        printf(" M - mover para coordenadas (depois digite: linha coluna)\n");
+        printf(" w/a/s/d - mover 1 célula (use letras MINÚSCULAS)\n");
+        printf(" A - abrir baú adjacente (maiúsculo A)\n");
+        printf(" Z - desfazer\n");
+        printf(" K - usar chave em porta adjacente\n");
+        printf(" N - usar poção (o programa pedirá o número do slot)\n");
+        printf(" Ou digite o numero do slot diretamente para usar poção\n");
+        printf(" Q - sair\n");
+        printf("Digite comando: ");
+
+        char linha_cmd[512];
+        entrada_segura(linha_cmd, sizeof(linha_cmd));
+        if (strlen(linha_cmd) == 0) continue;
+        char orig = linha_cmd[0];
+        char cmd = (char) toupper((unsigned char) linha_cmd[0]);
+
+        /* movimento rápido WASD: req. minúsculas para evitar conflito com 'A' abrir baú */
+        if (orig == 'w' || orig == 'a' || orig == 's' || orig == 'd') {
+            int dr = 0, dc = 0;
+            if (orig == 'w') { dr = -1; dc = 0; }
+            else if (orig == 's') { dr = 1; dc = 0; }
+            else if (orig == 'a') { dr = 0; dc = -1; }
+            else if (orig == 'd') { dr = 0; dc = 1; }
+            if (eh_traversavel(&estado, estado.ex_linha + dr, estado.ex_col + dc)) {
+                empilha_desfazer(&pdesf, &estado);
+                if (!tenta_mover(&estado, dr, dc)) {
+                    printf("Movimento bloqueado. Press Enter...");
+                    entrada_segura(linha_cmd, sizeof(linha_cmd));
+                }
+            } else {
+                printf("Movimento bloqueado. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+            }
+            continue;
+        }
+
+        if (cmd == 'Q') {
+            printf("Sair do jogo? (s/n): ");
+            char yn[8];
+            entrada_segura(yn, sizeof(yn));
+            if ((char) toupper((unsigned char)yn[0]) == 'S') { printf("Saindo...\n"); break; }
+            else continue;
+        } else if (cmd == 'M') {
+            int lr = -1, lc = -1;
+            printf("Destino linha coluna (ex: 10 27): ");
+            entrada_segura(linha_cmd, sizeof(linha_cmd));
+            if (sscanf(linha_cmd, "%d %d", &lr, &lc) != 2) {
+                printf("Entrada inválida. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+                continue;
+            }
+            if (lr < 0 || lr >= estado.altura || lc < 0 || lc >= estado.largura) {
+                printf("Destino fora do mapa. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+                continue;
+            }
+            int *path_l = (int*) malloc(sizeof(int) * (estado.largura * estado.altura));
+            int *path_c = (int*) malloc(sizeof(int) * (estado.largura * estado.altura));
+            if (!path_l || !path_c) { free(path_l); free(path_c); printf("Erro memória\n"); break; }
+            int path_len = 0;
+            if (!busca_bfs(&estado, estado.ex_linha, estado.ex_col, lr, lc, path_l, path_c, &path_len)) {
+                printf("Destino não alcançável. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+                free(path_l); free(path_c);
+                continue;
+            }
+            empilha_desfazer(&pdesf, &estado);
+            limpar_tela();
+            printf("Movendo para %02d,%02d (caminho mostrado com %%)\n", lr, lc);
+            imprime_mapa(&estado, 1, path_l, path_c, path_len);
+            printf("Pressione Enter para aplicar movimento...");
+            entrada_segura(linha_cmd, sizeof(linha_cmd));
+            /* aplica movimento final para destino */
+            estado.celulas[estado.ex_linha][estado.ex_col].tipo = CEL_LIVRE;
+            estado.celulas[estado.ex_linha][estado.ex_col].disp = ' ';
+            estado.ex_linha = lr; estado.ex_col = lc;
+            free(path_l); free(path_c);
+        } else if (cmd == 'A') {
+            /* abrir baú adjacente (maiúsculo A) */
+            int cr = -1, cc = -1;
+            if (!bau_adjacente(&estado, &cr, &cc)) {
+                printf("Nenhum baú adjacente. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+                continue;
+            }
+            empilha_desfazer(&pdesf, &estado);
+            printf("Abrindo baú em %d,%d...\n", cr, cc);
+            abrir_bau(&estado, cr, cc);
+            if (estado.hp <= 0) {
+                printf("Você morreu. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+                break;
+            }
+            printf("Press Enter...");
+            entrada_segura(linha_cmd, sizeof(linha_cmd));
+        } else if (cmd == 'Z') {
+            if (desempilha_desfazer(&pdesf, &estado)) {
+                estado.contador_desfeitos++;
+                printf("Desfeito. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+            } else {
+                printf("Nada a desfazer. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+            }
+        } else if (cmd == 'N') {
+            int slot = -1;
+            if (sscanf(linha_cmd + 1, "%d", &slot) != 1) {
+                printf("Qual slot (numero)? ");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+                if (sscanf(linha_cmd, "%d", &slot) != 1) { printf("Entrada inválida. Press Enter..."); entrada_segura(linha_cmd, sizeof(linha_cmd)); continue; }
+            }
+            if (slot < 1 || slot > estado.qtd_pocoes) {
+                printf("Slot inválido. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+                continue;
+            }
+            empilha_desfazer(&pdesf, &estado);
+            usar_pocao_slot(&estado, slot);
+            printf("Press Enter...");
+            entrada_segura(linha_cmd, sizeof(linha_cmd));
+        } else if (cmd == 'K') {
+            int tem_porta = 0;
+            int drs[4] = {-1,1,0,0}, dcs[4] = {0,0,-1,1};
+            for (int d = 0; d < 4; ++d) {
+                int nr = estado.ex_linha + drs[d], nc = estado.ex_col + dcs[d];
+                if (nr >= 0 && nr < estado.altura && nc >= 0 && nc < estado.largura && estado.celulas[nr][nc].tipo == CEL_TRANCADA) { tem_porta = 1; break; }
+            }
+            if (!tem_porta) {
+                printf("Nenhuma porta trancada adjacente. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+                continue;
+            }
+            if (estado.chaves <= 0) {
+                printf("Sem chaves. Press Enter...");
+                entrada_segura(linha_cmd, sizeof(linha_cmd));
+                continue;
+            }
+            empilha_desfazer(&pdesf, &estado);
+            usar_chave_adj(&estado);
+            printf("Press Enter...");
+            entrada_segura(linha_cmd, sizeof(linha_cmd));
+        } else {
+            /* aceita número diretamente para usar poção */
+            char *p = linha_cmd;
+            while (*p && isspace((unsigned char)*p)) ++p;
+            if (isdigit((unsigned char)*p) || ((*p == '-' || *p == '+') && isdigit((unsigned char)*(p + 1)))) {
+                int slot = 0;
+                if (sscanf(p, "%d", &slot) == 1) {
+                    if (slot < 1 || slot > estado.qtd_pocoes) {
+                        printf("Slot inválido. Press Enter...");
+                        entrada_segura(linha_cmd, sizeof(linha_cmd));
+                        continue;
+                    }
+                    empilha_desfazer(&pdesf, &estado);
+                    usar_pocao_slot(&estado, slot);
+                    printf("Press Enter...");
+                    entrada_segura(linha_cmd, sizeof(linha_cmd));
+                    continue;
+                }
+            }
+            printf("Comando desconhecido. Press Enter...");
+            entrada_segura(linha_cmd, sizeof(linha_cmd));
+        }
+    }
+
+    while (pdesf.topo > 0) { free(pdesf.pilha[--pdesf.topo]); }
+    return 0;
+}
